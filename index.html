@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>擴散模型玩具｜DDPM 去噪步驟</title>
+<style>
+:root{--bg:#0f1220;--card:#1a1e33;--ink:#eef0ff;--mut:#a7abd0;--acc:#ffb454;--acc2:#6ee7c8;--line:#333a63}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC","PingFang TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:20px 16px 6px;max-width:1080px;margin:auto}h1{margin:0 0 6px;font-size:1.55rem}.sub{color:var(--mut);margin:0}
+main{max-width:1080px;margin:auto;padding:14px 16px 30px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+.warn{border-left:4px solid var(--acc);background:#2a2113;padding:10px 12px;border-radius:8px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}.fig{text-align:center}.fig canvas{width:100%;max-width:240px;aspect-ratio:1;background:#05060d;border:1px solid var(--line);border-radius:10px;image-rendering:pixelated}
+.fig p{margin:5px 0 0;color:var(--mut);font-size:.9rem}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}label{color:var(--mut);font-size:.92rem}
+button,select,input[type=range]{font:inherit}button{background:#262c4e;color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:8px 13px;cursor:pointer}
+button:hover,button.on{background:var(--acc);color:#1a1200;border-color:var(--acc);font-weight:700}
+select{background:#262c4e;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px}
+input[type=range]{flex:1;min-width:140px;accent-color:var(--acc)}
+.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.stat{background:#12162b;border:1px solid var(--line);border-radius:10px;padding:9px}.stat b{display:block;font-size:1.12rem;color:var(--acc2)}.stat span{color:var(--mut);font-size:.85rem}
+#chart{width:100%;height:220px;background:#0b0e1d;border:1px solid var(--line);border-radius:10px}
+code,.math{background:#0b0e1d;border-radius:6px;padding:1px 6px;font-family:ui-monospace,Menlo,monospace;font-size:.92em}
+.math{display:block;padding:10px 12px;margin:8px 0;overflow-x:auto;white-space:nowrap}
+footer{color:var(--mut);font-size:.88rem;border-top:1px solid var(--line);padding-top:12px}
+@media(min-width:760px){.grid{grid-template-columns:repeat(4,1fr)}.stats{grid-template-columns:repeat(5,1fr)}h1{font-size:2rem}}
+</style>
+</head>
+<body>
+<header>
+<h1>🌫️ 擴散模型玩具：DDPM 去噪步驟</h1>
+<p class="sub">把一張 16×16 小圖一步步加噪到接近純高斯噪聲，再用反向過程一步步去噪生成。所有排程與後驗公式都是真的 DDPM 數學。</p>
+</header>
+<main>
+<section class="card warn"><strong>⚠️ 誠實標示：這是「玩具 score 模型」，不是訓練好的神經網路。</strong>
+真實 DDPM 用神經網路 ε<sub>θ</sub>(x<sub>t</sub>,t) 預測噪聲；這裡沒有訓練資料與網路，改用可解析計算的替代品：假設資料分布是 4 張原型圖（心形、星形、圓環、十字）各加小高斯擾動的<strong>高斯混合分布（GMM）</strong>，其 score ∇log p<sub>t</sub>(x) 有閉式解。好處是每一步都精確、可驗證；限制是它只能生成這 4 種原型的變體，學不到真實圖片的複雜結構。</section>
+
+<section class="card">
+<div class="row" id="patternRow" aria-label="選擇原型圖案"></div>
+<div class="row">
+<label>總步數 T <select id="selT"><option>50</option><option selected>100</option><option>200</option></select></label>
+<label>β 排程 <select id="selSched"><option value="cosine" selected>餘弦（cosine）</option><option value="linear">線性（linear，依 T 縮放）</option></select></label>
+<label>原型擾動 σ₀ <select id="selSigma"><option value="0.03">0.03（銳利）</option><option value="0.08" selected>0.08</option><option value="0.18">0.18（模糊）</option></select></label>
+</div>
+<div class="row"><label for="rngT">時間步 t</label><input type="range" id="rngT" min="0" max="100" value="0"><strong id="tLabel">t = 0 / 100</strong></div>
+<div class="row">
+<button id="btnNoise">🎲 重新抽噪聲 ε</button>
+<button id="btnFwd">▶ 前向加噪動畫</button>
+<button id="btnRevStep">↩ 反向一步</button>
+<button id="btnDenoise">✨ 從目前 x<sub>t</sub> 完整去噪</button>
+<button id="btnGen">🌱 從純噪聲生成新樣本</button>
+</div>
+<div class="grid">
+<div class="fig"><canvas id="cvX0" width="256" height="256"></canvas><p>原始 x₀（原型）</p></div>
+<div class="fig"><canvas id="cvXt" width="256" height="256"></canvas><p id="capXt">加噪後 x<sub>t</sub></p></div>
+<div class="fig"><canvas id="cvPred" width="256" height="256"></canvas><p>模型預測的 x̂₀（由 score 推得）</p></div>
+<div class="fig"><canvas id="cvGen" width="256" height="256"></canvas><p id="capGen">生成樣本（反向過程結果）</p></div>
+</div>
+<p id="status" role="status"></p>
+</section>
+
+<section class="card">
+<h2>📈 噪聲排程與目前步的量</h2>
+<canvas id="chart" width="960" height="440"></canvas>
+<p class="sub">橘線 β<sub>t</sub>（每步加入的噪聲變異數，放大顯示）、綠線 ᾱ<sub>t</sub>（原始訊號保留比例）、藍線訊噪比 SNR = ᾱ<sub>t</sub>/(1−ᾱ<sub>t</sub>)（log 尺度正規化）。直線標出目前 t。</p>
+<div class="stats">
+<div class="stat"><b id="stBeta">–</b><span>β_t</span></div>
+<div class="stat"><b id="stAlpha">–</b><span>α_t = 1 − β_t</span></div>
+<div class="stat"><b id="stAbar">–</b><span>ᾱ_t = Π α_s</span></div>
+<div class="stat"><b id="stSnr">–</b><span>SNR = ᾱ_t/(1−ᾱ_t)</span></div>
+<div class="stat"><b id="stPost">–</b><span>後驗變異數 β̃_t</span></div>
+</div>
+</section>
+
+<section class="card">
+<h2>🧮 背後的數學（真的）</h2>
+<p><strong>前向過程</strong>每步加一點高斯噪聲：</p>
+<span class="math">q(x_t | x_{t−1}) = N( √(1−β_t) · x_{t−1}, β_t I )</span>
+<p>因為高斯疊加可合併，任意 t 都能一步直達（閉式解），不必逐步模擬：</p>
+<span class="math">q(x_t | x_0) = N( √ᾱ_t · x_0, (1−ᾱ_t) I ),　ᾱ_t = Π_{s=1..t} (1−β_s)</span>
+<p><strong>反向後驗</strong>在已知 x₀ 時也是高斯（DDPM 論文公式）：</p>
+<span class="math">q(x_{t−1} | x_t, x_0) = N( μ̃_t, β̃_t I )</span>
+<span class="math">μ̃_t = [√ᾱ_{t−1}·β_t/(1−ᾱ_t)]·x_0 + [√α_t·(1−ᾱ_{t−1})/(1−ᾱ_t)]·x_t</span>
+<span class="math">β̃_t = (1−ᾱ_{t−1})/(1−ᾱ_t) · β_t</span>
+<p><strong>玩具 score 模型：</strong>資料分布取 GMM：p(x₀)=¼Σ<sub>k</sub> N(μ<sub>k</sub>, σ₀²I)，μ<sub>k</sub> 為 4 張原型。經前向加噪後邊際仍是 GMM：p<sub>t</sub>(x)=¼Σ<sub>k</sub> N(√ᾱ<sub>t</sub>μ<sub>k</sub>, (ᾱ<sub>t</sub>σ₀²+1−ᾱ<sub>t</sub>)I)，所以 score ∇log p<sub>t</sub>(x) 可精確算出，再換算成噪聲預測 ε̂ = −√(1−ᾱ<sub>t</sub>)·score 與 x̂₀ = (x<sub>t</sub>−√(1−ᾱ<sub>t</sub>)ε̂)/√ᾱ<sub>t</sub>。反向採樣用 DDPM 祖先採樣：x<sub>t−1</sub> = μ<sub>θ</sub> + √β̃<sub>t</sub>·z，其中 μ<sub>θ</sub> = (1/√α<sub>t</sub>)(x<sub>t</sub> − β<sub>t</sub>/√(1−ᾱ<sub>t</sub>)·ε̂)。</p>
+<p>試著把 t 拉到最大：x<sub>t</sub> 幾乎是純噪聲，x̂₀ 會變成 4 張原型的平均（模型「不確定」）；t 變小時 x̂₀ 才逐漸「選邊」成某張原型——這正是擴散模型生成的核心現象。</p>
+</section>
+
+<footer>免責聲明：本頁為教育／示範用途的玩具模型，使用解析式高斯混合 score 取代真實 DDPM 的訓練神經網路，生成結果僅限內建原型圖案，不代表真實擴散模型的品質或能力。所有計算皆在本機瀏覽器完成，不上傳任何資料。</footer>
+</main>
+<script>
+'use strict';
+/* ---------- RNG（可重現） ---------- */
+function mulberry32(seed){let a=seed>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function randn(rng){let u=0,v=0;while(u===0)u=rng();while(v===0)v=rng();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}
+
+/* ---------- 16x16 原型圖（值域 [-1,1]） ---------- */
+var SIZE=16,DIM=SIZE*SIZE;
+function makePattern(kind){
+  var img=new Array(DIM).fill(-1);
+  for(var r=0;r<SIZE;r++)for(var c=0;c<SIZE;c++){
+    var x=(c-(SIZE-1)/2)/((SIZE-1)/2),y=((SIZE-1)/2-r)/((SIZE-1)/2),on=false;
+    if(kind==='heart'){var yy=y-0.12;on=Math.pow(x*x+yy*yy-0.42,3)-x*x*Math.pow(yy,3)<0;}
+    else if(kind==='star'){var ang=Math.atan2(y,x),rad=Math.hypot(x,y);var rr=0.52+0.34*Math.cos(5*ang+Math.PI/2);on=rad<rr*0.92&&rad<0.95;}
+    else if(kind==='ring'){var d=Math.hypot(x,y);on=d>0.42&&d<0.82;}
+    else if(kind==='cross'){on=(Math.abs(x)<0.24&&Math.abs(y)<0.85)||(Math.abs(y)<0.24&&Math.abs(x)<0.85);}
+    else if(kind==='diamond'){on=Math.abs(x)+Math.abs(y)<0.85;}
+    img[r*SIZE+c]=on?1:-1;
+  }
+  return img;
+}
+var PATTERNS={heart:{label:'❤️ 心形',img:makePattern('heart')},star:{label:'⭐ 星形',img:makePattern('star')},
+  ring:{label:'⭕ 圓環',img:makePattern('ring')},cross:{label:'✚ 十字',img:makePattern('cross')}};
+var PROTOTYPES=Object.keys(PATTERNS).map(function(k){return PATTERNS[k].img;});
+
+/* ---------- 噪聲排程 ---------- */
+function makeSchedule(T,type){
+  T=Math.max(2,Math.floor(T));type=type||'cosine';
+  var betas=new Array(T+1),alphas=new Array(T+1),abars=new Array(T+1);
+  betas[0]=0;alphas[0]=1;abars[0]=1;
+  if(type==='linear'){
+    // DDPM 原文 T=1000、beta 由 1e-4 線性到 0.02；玩具版依 T 縮放，維持總噪聲量相當
+    var scale=1000/T;
+    for(var t=1;t<=T;t++){betas[t]=Math.min(0.999,(0.0001+(0.02-0.0001)*(t-1)/Math.max(1,T-1))*scale);}
+  }else{ // cosine（Nichol & Dhariwal）
+    var s=0.008,f=function(u){return Math.pow(Math.cos(((u/T+s)/(1+s))*Math.PI/2),2);},f0=f(0);
+    var prev=1;
+    for(var t2=1;t2<=T;t2++){var abar=f(t2)/f0;betas[t2]=Math.min(0.999,Math.max(1e-6,1-abar/prev));prev=abar;}
+  }
+  for(var i=1;i<=T;i++){alphas[i]=1-betas[i];abars[i]=abars[i-1]*alphas[i];}
+  return{T:T,type:type,betas:betas,alphas:alphas,abars:abars};
+}
+function snr(sched,t){var a=sched.abars[t];return a/(1-a);}
+function posteriorVar(sched,t){ // beta-tilde_t，t>=1
+  if(t<1)return 0;
+  return (1-sched.abars[t-1])/(1-sched.abars[t])*sched.betas[t];
+}
+/* q(x_t|x_0) 閉式採樣：sqrt(abar) x0 + sqrt(1-abar) eps */
+function qSample(sched,x0,t,eps){
+  var a=Math.sqrt(sched.abars[t]),b=Math.sqrt(1-sched.abars[t]);
+  return x0.map(function(v,i){return a*v+b*eps[i];});
+}
+/* q(x_{t-1}|x_t,x_0) 後驗平均（DDPM 公式） */
+function posteriorMean(sched,xt,x0,t){
+  var abar=sched.abars[t],abarPrev=sched.abars[t-1],beta=sched.betas[t],alpha=sched.alphas[t];
+  var c0=Math.sqrt(abarPrev)*beta/(1-abar),c1=Math.sqrt(alpha)*(1-abarPrev)/(1-abar);
+  return xt.map(function(v,i){return c0*x0[i]+c1*v;});
+}
+/* ---------- 玩具 score：GMM 的精確 score ---------- */
+/* p_t(x) = mean_k N(sqrt(abar) mu_k, (abar*sigma0^2 + 1-abar) I) */
+function gmmResponsibilities(sched,x,t,sigma0,protos){
+  protos=protos||PROTOTYPES;sigma0=(sigma0==null?0.08:sigma0);
+  var abar=sched.abars[t],sa=Math.sqrt(abar),varT=abar*sigma0*sigma0+(1-abar);
+  var logw=protos.map(function(mu){
+    var d2=0;for(var i=0;i<x.length;i++){var d=x[i]-sa*mu[i];d2+=d*d;}
+    return -d2/(2*varT);
+  });
+  var m=Math.max.apply(null,logw),ws=logw.map(function(v){return Math.exp(v-m);});
+  var sum=ws.reduce(function(a,b){return a+b;},0);
+  return ws.map(function(v){return v/sum;});
+}
+function scoreGMM(sched,x,t,sigma0,protos){
+  protos=protos||PROTOTYPES;sigma0=(sigma0==null?0.08:sigma0);
+  var abar=sched.abars[t],sa=Math.sqrt(abar),varT=abar*sigma0*sigma0+(1-abar);
+  var resp=gmmResponsibilities(sched,x,t,sigma0,protos);
+  var out=new Array(x.length).fill(0);
+  protos.forEach(function(mu,k){
+    if(resp[k]<1e-12)return;
+    for(var i=0;i<x.length;i++)out[i]+=resp[k]*(-(x[i]-sa*mu[i])/varT);
+  });
+  return out;
+}
+function predictEpsilon(sched,x,t,sigma0,protos){
+  var abar=sched.abars[t],coef=-Math.sqrt(1-abar);
+  return scoreGMM(sched,x,t,sigma0,protos).map(function(v){return coef*v;});
+}
+function predictX0(sched,x,t,sigma0,protos){
+  if(t===0)return x.slice();
+  var abar=sched.abars[t],eps=predictEpsilon(sched,x,t,sigma0,protos);
+  var sa=Math.sqrt(abar),b=Math.sqrt(1-abar);
+  return x.map(function(v,i){return (v-b*eps[i])/sa;});
+}
+/* DDPM 祖先採樣反向一步：x_{t-1} = mu_theta + sqrt(beta-tilde) z */
+function reverseStep(sched,x,t,rng,sigma0,protos){
+  if(t<1)return x.slice();
+  rng=rng||Math.random;
+  var beta=sched.betas[t],alpha=sched.alphas[t],abar=sched.abars[t];
+  var eps=predictEpsilon(sched,x,t,sigma0,protos);
+  var coef=beta/Math.sqrt(1-abar),sa=Math.sqrt(alpha);
+  var sd=t>1?Math.sqrt(posteriorVar(sched,t)):0;
+  return x.map(function(v,i){return (v-coef*eps[i])/sa+(sd?sd*randn(rng):0);});
+}
+function generate(sched,rng,sigma0,protos,startX,startT){
+  rng=rng||Math.random;
+  var x=startX?startX.slice():Array.from({length:DIM},function(){return randn(rng);});
+  var t0=startT==null?sched.T:startT;
+  for(var t=t0;t>=1;t--)x=reverseStep(sched,x,t,rng,sigma0,protos);
+  return x;
+}
+function nearestPrototype(x,protos){
+  protos=protos||PROTOTYPES;var best=0,bestD=Infinity;
+  protos.forEach(function(mu,k){var d=0;for(var i=0;i<x.length;i++){var dd=x[i]-mu[i];d+=dd*dd;}if(d<bestD){bestD=d;best=k;}});
+  return{index:best,mse:bestD/x.length};
+}
+
+/* ---------- UI 狀態 ---------- */
+var state={pattern:'heart',T:100,schedType:'cosine',sigma0:0.08,t:0,seed:20261214,
+  sched:null,eps:null,xt:null,gen:null,genT:null,playing:false};
+state.sched=makeSchedule(state.T,state.schedType);
+function freshEps(){var rng=mulberry32(state.seed);state.eps=Array.from({length:DIM},function(){return randn(rng);});}
+freshEps();
+function currentX0(){return PATTERNS[state.pattern].img;}
+function refreshXt(){state.xt=qSample(state.sched,currentX0(),state.t,state.eps);}
+
+function ctxOf(id){try{var c=document.getElementById(id);return c?c.getContext('2d'):null;}catch(e){return null;}}
+function drawImg(id,img){
+  var ctx=ctxOf(id);if(!ctx||!img)return;
+  var cell=256/SIZE;
+  for(var r=0;r<SIZE;r++)for(var c=0;c<SIZE;c++){
+    var v=Math.max(-1.6,Math.min(1.6,img[r*SIZE+c]));
+    var u=(v+1)/2; // -1..1 -> 0..1
+    var R=Math.round(20+235*Math.max(0,u)),G=Math.round(24+170*u),B=Math.round(60+120*(1-u));
+    ctx.fillStyle='rgb('+R+','+G+','+B+')';
+    ctx.fillRect(c*cell,r*cell,cell+0.5,cell+0.5);
+  }
+}
+function drawChart(){
+  var ctx=ctxOf('chart');if(!ctx)return;
+  var W=960,H=440,pad=50,s=state.sched;
+  ctx.clearRect(0,0,W,H);ctx.strokeStyle='#333a63';ctx.lineWidth=1;
+  for(var g=0;g<=4;g++){var y=pad+(H-2*pad)*g/4;ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(W-pad,y);ctx.stroke();}
+  var maxBeta=Math.max.apply(null,s.betas.slice(1));
+  var series=[
+    {data:s.betas.map(function(v){return v/maxBeta;}),color:'#ffb454'},
+    {data:s.abars,color:'#6ee7c8'},
+    {data:s.abars.map(function(a,t){if(t===0)return 1;var v=Math.log10(a/(1-a));return Math.max(0,Math.min(1,(v+4)/8));}),color:'#7aa2ff'}
+  ];
+  series.forEach(function(ser){
+    ctx.strokeStyle=ser.color;ctx.lineWidth=3;ctx.beginPath();
+    for(var t=0;t<=s.T;t++){var x=pad+(W-2*pad)*t/s.T,y=pad+(H-2*pad)*(1-ser.data[t]);t===0?ctx.moveTo(x,y):ctx.lineTo(x,y);}
+    ctx.stroke();
+  });
+  var tx=pad+(W-2*pad)*state.t/s.T;
+  ctx.strokeStyle='#ffffff';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(tx,pad);ctx.lineTo(tx,H-pad);ctx.stroke();
+  ctx.fillStyle='#a7abd0';ctx.font='24px sans-serif';
+  ctx.fillText('t=0',pad,H-12);ctx.fillText('t=T='+s.T,W-pad-90,H-12);
+  ctx.fillStyle='#ffb454';ctx.fillText('β_t（正規化）',pad+8,pad-14);
+  ctx.fillStyle='#6ee7c8';ctx.fillText('ᾱ_t',pad+230,pad-14);
+  ctx.fillStyle='#7aa2ff';ctx.fillText('log SNR（正規化）',pad+320,pad-14);
+}
+function fmt(v){return v>=0.01?v.toFixed(4):v.toExponential(2);}
+function render(){
+  refreshXt();
+  var s=state.sched,t=state.t;
+  drawImg('cvX0',currentX0());drawImg('cvXt',state.xt);
+  drawImg('cvPred',t===0?currentX0():predictX0(s,state.xt,t,state.sigma0));
+  if(state.gen)drawImg('cvGen',state.gen);
+  drawChart();
+  var el=function(id){return document.getElementById(id);};
+  if(el('tLabel'))el('tLabel').textContent='t = '+t+' / '+s.T;
+  if(el('rngT')){el('rngT').max=s.T;if(+el('rngT').value!==t)el('rngT').value=t;}
+  if(el('capXt'))el('capXt').textContent='加噪後 x_t（t='+t+'）';
+  if(el('stBeta'))el('stBeta').textContent=t===0?'0':fmt(s.betas[t]);
+  if(el('stAlpha'))el('stAlpha').textContent=t===0?'1':fmt(s.alphas[t]);
+  if(el('stAbar'))el('stAbar').textContent=fmt(s.abars[t]);
+  if(el('stSnr'))el('stSnr').textContent=t===0?'∞':fmt(snr(s,t));
+  if(el('stPost'))el('stPost').textContent=t===0?'0':fmt(posteriorVar(s,t));
+  var resp=gmmResponsibilities(s,state.xt,t,state.sigma0);
+  var names=Object.keys(PATTERNS);
+  if(el('status'))el('status').textContent='玩具 score 模型對 4 張原型的責任度（responsibility）：'+
+    names.map(function(k,i){return PATTERNS[k].label+' '+(resp[i]*100).toFixed(1)+'%';}).join('、')+
+    (state.genT!=null?'　｜　生成圖目前在 t='+state.genT:'');
+}
+function setT(t){state.t=Math.max(0,Math.min(state.sched.T,Math.round(t)));render();}
+function rebuild(){state.sched=makeSchedule(state.T,state.schedType);state.t=Math.min(state.t,state.T);state.gen=null;state.genT=null;render();}
+var timer=null;
+function stopAnim(){state.playing=false;if(timer){clearInterval(timer);timer=null;}}
+function animateForward(){
+  stopAnim();state.playing=true;setT(0);
+  timer=setInterval(function(){if(state.t>=state.sched.T){stopAnim();return;}setT(state.t+Math.max(1,Math.round(state.sched.T/50)));},60);
+}
+function animateReverse(fromX,fromT){
+  stopAnim();state.playing=true;
+  var rng=mulberry32(state.seed+999),x=fromX.slice(),t=fromT;
+  state.gen=x;state.genT=t;render();
+  timer=setInterval(function(){
+    if(t<1){stopAnim();var near=nearestPrototype(state.gen);
+      var el=document.getElementById('capGen');
+      if(el)el.textContent='生成樣本（最接近 '+PATTERNS[Object.keys(PATTERNS)[near.index]].label+'，MSE='+near.mse.toFixed(3)+'）';
+      render();return;}
+    var steps=Math.max(1,Math.round(state.sched.T/60));
+    for(var i=0;i<steps&&t>=1;i++){x=reverseStep(state.sched,x,t,rng,state.sigma0);t--;}
+    state.gen=x;state.genT=t;render();
+  },50);
+}
+function initUI(){
+  var row=document.getElementById('patternRow');if(!row)return;
+  Object.keys(PATTERNS).forEach(function(k){
+    var b=document.createElement('button');b.textContent=PATTERNS[k].label;b.dataset.pattern=k;
+    if(k===state.pattern)b.className='on';
+    b.onclick=function(){state.pattern=k;row.querySelectorAll('button').forEach(function(x){x.classList.toggle('on',x.dataset.pattern===k);});render();};
+    row.appendChild(b);
+  });
+  document.getElementById('selT').onchange=function(e){state.T=+e.target.value;rebuild();};
+  document.getElementById('selSched').onchange=function(e){state.schedType=e.target.value;rebuild();};
+  document.getElementById('selSigma').onchange=function(e){state.sigma0=+e.target.value;render();};
+  document.getElementById('rngT').oninput=function(e){stopAnim();setT(+e.target.value);};
+  document.getElementById('btnNoise').onclick=function(){state.seed=(state.seed*1103515245+12345)>>>0;freshEps();render();};
+  document.getElementById('btnFwd').onclick=animateForward;
+  document.getElementById('btnRevStep').onclick=function(){
+    stopAnim();
+    if(state.genT==null||state.genT<1){state.gen=state.xt.slice();state.genT=state.t;}
+    if(state.genT>=1){state.gen=reverseStep(state.sched,state.gen,state.genT,mulberry32(state.seed+state.genT),state.sigma0);state.genT--;}
+    render();
+  };
+  document.getElementById('btnDenoise').onclick=function(){animateReverse(state.xt,state.t);};
+  document.getElementById('btnGen').onclick=function(){
+    var rng=mulberry32((Date.now()%1000000000)>>>0);
+    var x0=Array.from({length:DIM},function(){return randn(rng);});
+    animateReverse(x0,state.sched.T);
+  };
+  render();
+}
+if(document.getElementById('patternRow'))initUI();else document.addEventListener('DOMContentLoaded',initUI);
+
+window.__app={mulberry32:mulberry32,randn:randn,SIZE:SIZE,DIM:DIM,PATTERNS:PATTERNS,PROTOTYPES:PROTOTYPES,
+  makePattern:makePattern,makeSchedule:makeSchedule,snr:snr,posteriorVar:posteriorVar,qSample:qSample,
+  posteriorMean:posteriorMean,gmmResponsibilities:gmmResponsibilities,scoreGMM:scoreGMM,
+  predictEpsilon:predictEpsilon,predictX0:predictX0,reverseStep:reverseStep,generate:generate,
+  nearestPrototype:nearestPrototype,state:state,setT:setT,rebuild:rebuild,render:render};
+</script>
+</body>
+</html>
